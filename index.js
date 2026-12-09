@@ -1,4 +1,5 @@
 require('dotenv').config();
+const { Readable } = require('stream');
 const {
   Client,
   Events,
@@ -13,7 +14,11 @@ const {
   VoiceConnectionStatus,
   entersState,
   getVoiceConnection,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
 } = require('@discordjs/voice');
+const googleTTS = require('google-tts-api');
 
 const TOKEN = process.env.DISCORD_TOKEN;
 let targetChannelId = '1372568709021044761';
@@ -44,6 +49,55 @@ const commands = [
     ),
 ];
 
+// Audio Player & Antrean TTS
+const audioPlayer = createAudioPlayer();
+const ttsQueue = [];
+let isSpeaking = false;
+
+async function processTTSQueue() {
+  if (isSpeaking || ttsQueue.length === 0) return;
+
+  const { text, guildId } = ttsQueue.shift();
+  const connection = getVoiceConnection(guildId);
+  if (!connection) return processTTSQueue();
+
+  isSpeaking = true;
+  try {
+    const url = googleTTS.getAudioUrl(text.slice(0, 200), {
+      lang: 'jw',
+      slow: false,
+      host: 'https://translate.google.com',
+    });
+
+    const res = await fetch(url);
+    const stream = Readable.fromWeb(res.body);
+    const resource = createAudioResource(stream);
+
+    connection.subscribe(audioPlayer);
+    audioPlayer.play(resource);
+  } catch (err) {
+    console.error('Gagal putar TTS:', err.message);
+    isSpeaking = false;
+    processTTSQueue();
+  }
+}
+
+audioPlayer.on(AudioPlayerStatus.Idle, () => {
+  isSpeaking = false;
+  processTTSQueue();
+});
+
+audioPlayer.on('error', (err) => {
+  console.error('AudioPlayer error:', err.message);
+  isSpeaking = false;
+  processTTSQueue();
+});
+
+function speakTTS(text, guildId) {
+  ttsQueue.push({ text, guildId });
+  processTTSQueue();
+}
+
 async function connectToVC(channelId = targetChannelId) {
   if (!shouldStay || !channelId) return;
 
@@ -62,8 +116,10 @@ async function connectToVC(channelId = targetChannelId) {
       guildId: channel.guild.id,
       adapterCreator: channel.guild.voiceAdapterCreator,
       selfDeaf: true,
-      selfMute: true,
+      selfMute: false, // Wajib false biar bot bisa ngomong TTS
     });
+
+    connection.subscribe(audioPlayer);
 
     connection.on(VoiceConnectionStatus.Ready, () => {
       console.log(`Berhasil stay di VC: ${channel.name}`);
@@ -145,7 +201,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const song = data.find((item) => item.plainLyrics);
 
       if (!song) {
-        return interaction.editReply(`Lirik buat **${query}** nggak ketemu bro`);
+        return interaction.editReply(`Lirik buat **${query}** nggak ketemu bro 😢`);
       }
 
       const lyrics =
@@ -169,10 +225,31 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
-  if (!shouldStay || newState.id !== client.user.id) return;
-  if (newState.channelId && newState.channelId !== targetChannelId) {
-    console.log('Bot dipindah ke VC lain, kembali ke VC target...');
-    setTimeout(() => connectToVC(targetChannelId), 3_000);
+  // 1. Kalau bot sendiri dipindah ke VC lain, balikin ke VC target
+  if (newState.id === client.user.id) {
+    if (shouldStay && newState.channelId && newState.channelId !== targetChannelId) {
+      console.log('Bot dipindah ke VC lain, kembali ke VC target...');
+      setTimeout(() => connectToVC(targetChannelId), 3_000);
+    }
+    return;
+  }
+
+  // 2. Sapaan TTS otomatis saat member (bukan bot) baru masuk ke VC target
+  if (newState.member?.user?.bot) return;
+
+  const baruMasuk =
+    oldState.channelId !== targetChannelId && newState.channelId === targetChannelId;
+
+    if (baruMasuk) {
+    const nama = newState.member.displayName.replace(/[^\p{L}\p{N}\s]/gu, '').trim() || 'kawan';
+    console.log(`Menunggu 1 detik sebelum menyapa ${nama}...`);
+
+    setTimeout(() => {
+      // Cek lagi biar nggak nyapa kalau orangnya langsung cabut sebelum 1 detik
+      if (newState.member.voice?.channelId === targetChannelId) {
+        speakTTS(`Halo ${nama}, selamat datang!`, newState.guild.id);
+      }
+    }, 1_000); // 1000 ms = 1 detik (ubah ke 1500 atau 2000 kalau kurang lama)
   }
 });
 
