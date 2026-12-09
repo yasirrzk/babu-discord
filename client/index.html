@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Lirik Activity</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="track-info">
+          <div id="track-title" class="track-title">Menunggu lagu...</div>
+          <div id="track-meta" class="track-meta">Ketik /play di voice channel</div>
+        </div>
+        <div class="status-wrap">
+          <span id="status-dot" class="status-dot connecting"></span>
+          <span id="status-text" class="status-text">Menghubungkan...</span>
+        </div>
+      </header>
+
+      <main id="lyrics-stage" class="lyrics-stage">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">🎵</div>
+          <h2 id="empty-title">Belum ada lagu yang diputar</h2>
+          <p id="empty-desc">Gunakan perintah <code>/play &lt;judul lagu&gt;</code> di Discord untuk mulai memutar musik dan menampilkan lirik.</p>
+        </div>
+        <div id="lyrics-list" class="lyrics-list hidden"></div>
+      </main>
+
+      <footer id="player-bar" class="player-bar hidden">
+        <span id="time-current" class="time-label">0:00</span>
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <span id="time-total" class="time-label">0:00</span>
+        <span id="pause-badge" class="pause-badge hidden">DIJEDA</span>
+      </footer>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
