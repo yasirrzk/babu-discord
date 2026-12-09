@@ -8,6 +8,8 @@ const {
   GatewayIntentBits,
   ChannelType,
   ActivityType,
+  ApplicationCommandType,
+  EntryPointCommandHandlerType,
   SlashCommandBuilder,
   EmbedBuilder,
   MessageFlags,
@@ -23,6 +25,7 @@ const {
   StreamType,
 } = require('@discordjs/voice');
 const googleTTS = require('google-tts-api');
+const { startActivityServer } = require('./activityServer');
 
 const execFileP = promisify(execFile);
 
@@ -33,11 +36,28 @@ let shouldStay = true;
 // Geser lirik kalau terasa terlalu cepat (angka negatif) atau terlambat (positif), satuan detik
 const LYRIC_OFFSET = 0;
 
+// ───────────────────────── Activity (tampilan lirik) ─────────────────────────
+// Port ini yang dipetakan lewat tunnel / URL Mappings di Developer Portal.
+// ACTIVITY_HOST=0.0.0.0 hanya perlu kalau bot jalan di Docker atau hosting yang
+// meneruskan trafik dari luar container.
+const activity = startActivityServer({
+  port: Number(process.env.PORT) || 3000,
+  host: process.env.ACTIVITY_HOST || '127.0.0.1',
+});
+
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
 });
 
 const commands = [
+  // Entry point: dipakai Discord untuk membuka Activity dari App Launcher.
+  // Wajib ikut didaftarkan karena set() di bawah menimpa semua command global.
+  {
+    name: 'launch',
+    description: 'Buka Activity lirik',
+    type: ApplicationCommandType.PrimaryEntryPoint,
+    handler: EntryPointCommandHandlerType.DiscordLaunchActivity,
+  },
   new SlashCommandBuilder()
     .setName('join')
     .setDescription('Pindahkan bot untuk stay di Voice Channel kamu saat ini'),
@@ -73,7 +93,8 @@ const audioPlayer = createAudioPlayer();
 
 // ───────────────────────── Musik & Lirik ─────────────────────────
 const musicQueue = [];
-let current = null; // { ...track, proc, timer, lyricMsg }
+let current = null; // { ...track, proc, resource, timer }
+let trackSeq = 0;
 
 function parseLRC(lrc) {
   return lrc
@@ -112,7 +133,9 @@ async function searchYT(query) {
 }
 
 async function findLyrics(query, ytTitle, duration) {
-  const tries = [...new Set([query, cleanTitle(ytTitle)])];
+  // Kalau query berupa link, jangan dicari ke LRCLIB; cukup pakai judul video
+  const isLink = /^https?:\/\//i.test(query);
+  const tries = [...new Set([isLink ? null : query, cleanTitle(ytTitle)].filter(Boolean))];
   for (const q of tries) {
     try {
       const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
@@ -132,22 +155,12 @@ async function findLyrics(query, ytTitle, duration) {
   return null;
 }
 
-function renderLyrics(t, i) {
-  const embed = new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setTitle(`🎵 ${t.title}`)
-    .setFooter({ text: `Diminta oleh ${t.requestedBy}` });
-  if (t.artist) embed.setAuthor({ name: t.artist });
-
-  if (!t.lines) {
-    return embed.setDescription('*Lirik bertimestamp tidak ditemukan untuk lagu ini.*');
-  }
-  const start = Math.max(0, i - 2);
-  const view = t.lines
-    .slice(start, i + 4)
-    .map((l, k) => (start + k === i ? `**▶ ${l.text || '♪'}**` : l.text || '♪'))
-    .join('\n');
-  return embed.setDescription(view || '♪');
+// Kirim posisi putar terkini ke Activity. Dipanggil tiap detik dan saat pause/resume.
+function pushSync() {
+  if (!current) return;
+  // Selain Playing (jeda, buffering) dianggap tidak maju, supaya lirik tidak jalan sendiri
+  const paused = audioPlayer.state.status !== AudioPlayerStatus.Playing;
+  activity.sync(current.guildId, current.resource.playbackDuration / 1000, paused);
 }
 
 function finishCurrent() {
@@ -156,13 +169,7 @@ function finishCurrent() {
   try {
     current.proc?.kill('SIGKILL');
   } catch {}
-  if (current.lyricMsg) {
-    const done = new EmbedBuilder()
-      .setColor(0x2b2d31)
-      .setTitle(`✅ Selesai: ${current.title}`)
-      .setFooter({ text: `Diminta oleh ${current.requestedBy}` });
-    current.lyricMsg.edit({ embeds: [done] }).catch(() => {});
-  }
+  activity.clear(current.guildId);
   current = null;
 }
 
@@ -189,24 +196,27 @@ async function playNext() {
     ttsQueue.length = 0;
     isSpeaking = false;
 
-    current = { ...track, proc, resource, timer: null, lyricMsg: null };
+    current = { ...track, proc, resource, timer: null };
     connection.subscribe(audioPlayer);
     audioPlayer.play(resource);
 
-    current.lyricMsg = await track.channel.send({ embeds: [renderLyrics(current, -1)] });
+    // Beri tahu Activity ada lagu baru, lalu sinkronkan posisi tiap detik
+    activity.setTrack(track.guildId, {
+      id: ++trackSeq,
+      title: track.title,
+      artist: track.artist || '',
+      requestedBy: track.requestedBy,
+      duration: track.duration || 0,
+      lyricOffset: LYRIC_OFFSET,
+      hasLyrics: Boolean(track.lines),
+      lines: track.lines || [],
+    });
 
-    if (current.lines) {
-      const me = current;
-      let last = -2;
-      me.timer = setInterval(() => {
-        if (current !== me) return clearInterval(me.timer);
-        const pos = me.resource.playbackDuration / 1000 + LYRIC_OFFSET;
-        const i = me.lines.findLastIndex((l) => l.t <= pos);
-        if (i === last) return;
-        last = i;
-        me.lyricMsg.edit({ embeds: [renderLyrics(me, i)] }).catch(() => {});
-      }, 400);
-    }
+    const me = current;
+    me.timer = setInterval(() => {
+      if (current !== me) return clearInterval(me.timer);
+      pushSync();
+    }, 1000);
   } catch (err) {
     console.error('Gagal putar lagu:', err.message);
     finishCurrent();
@@ -330,8 +340,12 @@ client.once(Events.ClientReady, async (c) => {
     activities: [{ name: 'Jagain Streak VC 🔥', type: ActivityType.Watching }],
   });
 
-  await c.application.commands.set(commands);
-  console.log('Slash commands aktif: /join /leave /lirik /play /skip /stop /pause /resume');
+  try {
+    await c.application.commands.set(commands);
+    console.log('Slash commands aktif: /launch /join /leave /lirik /play /skip /stop /pause /resume');
+  } catch (err) {
+    console.error('Gagal mendaftarkan command:', err.message);
+  }
 
   connectToVC(targetChannelId);
 });
@@ -426,10 +440,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       const track = {
         guildId: interaction.guildId,
-        channel: interaction.channel,
         url: info.url,
         title: lyric?.trackName || cleanTitle(info.title) || info.title,
         artist: lyric?.artistName || info.uploader,
+        duration: info.duration,
         lines: lyric ? parseLRC(lyric.syncedLyrics) : null,
         requestedBy: interaction.member.displayName,
       };
@@ -438,7 +452,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (current) {
         return interaction.editReply(`➕ Masuk antrean (#${musicQueue.length}): **${track.title}**`);
       }
-      await interaction.editReply(`▶ Memutar: **${track.title}**`);
+      const hint = track.lines
+        ? 'Lirik tampil di Activity: klik tombol roket di voice channel.'
+        : 'Lirik bertimestamp tidak ditemukan untuk lagu ini.';
+      await interaction.editReply(`▶ Memutar: **${track.title}**\n${hint}`);
       return playNext();
     } catch (err) {
       console.error('Error /play:', err.message);
@@ -465,6 +482,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
     }
     audioPlayer.pause();
+    pushSync();
     return interaction.reply('⏸ Dijeda');
   }
 
@@ -473,6 +491,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
     }
     audioPlayer.unpause();
+    pushSync();
     return interaction.reply('▶ Dilanjutkan');
   }
 });
