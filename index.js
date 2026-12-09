@@ -1,5 +1,7 @@
 require('dotenv').config();
 const { Readable } = require('stream');
+const { execFile, spawn } = require('child_process');
+const { promisify } = require('util');
 const {
   Client,
   Events,
@@ -8,6 +10,7 @@ const {
   ActivityType,
   SlashCommandBuilder,
   EmbedBuilder,
+  MessageFlags,
 } = require('discord.js');
 const {
   joinVoiceChannel,
@@ -17,18 +20,21 @@ const {
   createAudioPlayer,
   createAudioResource,
   AudioPlayerStatus,
+  StreamType,
 } = require('@discordjs/voice');
 const googleTTS = require('google-tts-api');
+
+const execFileP = promisify(execFile);
 
 const TOKEN = process.env.DISCORD_TOKEN;
 let targetChannelId = '1372568709021044761';
 let shouldStay = true;
 
+// Geser lirik kalau terasa terlalu cepat (angka negatif) atau terlambat (positif), satuan detik
+const LYRIC_OFFSET = 0;
+
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildVoiceStates,
-  ],
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
 });
 
 const commands = [
@@ -47,14 +53,195 @@ const commands = [
         .setDescription('Judul lagu (bisa tambah nama artis, misal: Nina Feast)')
         .setRequired(true)
     ),
+  new SlashCommandBuilder()
+    .setName('play')
+    .setDescription('Putar lagu dengan lirik berjalan')
+    .addStringOption((opt) =>
+      opt
+        .setName('query')
+        .setDescription('Judul lagu + artis, atau link YouTube')
+        .setRequired(true)
+    ),
+  new SlashCommandBuilder().setName('skip').setDescription('Lewati lagu yang sedang diputar'),
+  new SlashCommandBuilder().setName('stop').setDescription('Hentikan lagu dan kosongkan antrean'),
+  new SlashCommandBuilder().setName('pause').setDescription('Jeda lagu'),
+  new SlashCommandBuilder().setName('resume').setDescription('Lanjutkan lagu'),
 ];
 
-// Audio Player & Antrean TTS
+// ───────────────────────── Audio Player ─────────────────────────
 const audioPlayer = createAudioPlayer();
+
+// ───────────────────────── Musik & Lirik ─────────────────────────
+const musicQueue = [];
+let current = null; // { ...track, proc, timer, lyricMsg }
+
+function parseLRC(lrc) {
+  return lrc
+    .split('\n')
+    .map((l) => {
+      const m = l.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
+      return m ? { t: +m[1] * 60 + parseFloat(m[2]), text: m[3] } : null;
+    })
+    .filter(Boolean);
+}
+
+function cleanTitle(title) {
+  return title
+    .replace(/[\(\[][^\)\]]*[\)\]]/g, '')
+    .replace(/official|video|music|lyrics?|lirik|audio|mv|hd|4k/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function searchYT(query) {
+  const target = /^https?:\/\//i.test(query) ? query : `ytsearch1:${query}`;
+  const { stdout } = await execFileP(
+    'yt-dlp',
+    ['--dump-single-json', '--no-playlist', '--no-warnings', target],
+    { maxBuffer: 20 * 1024 * 1024, timeout: 30_000 }
+  );
+  const json = JSON.parse(stdout);
+  const e = json.entries ? json.entries[0] : json;
+  if (!e) throw new Error('Video tidak ditemukan');
+  return {
+    url: e.webpage_url || e.url,
+    title: e.title,
+    uploader: e.uploader || e.channel || '',
+    duration: e.duration || 0,
+  };
+}
+
+async function findLyrics(query, ytTitle, duration) {
+  const tries = [...new Set([query, cleanTitle(ytTitle)])];
+  for (const q of tries) {
+    try {
+      const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
+        headers: { 'User-Agent': 'babu-discord-bot/1.0' },
+      });
+      const data = await res.json();
+      const list = data.filter((d) => d.syncedLyrics);
+      if (!list.length) continue;
+      if (duration) list.sort((a, b) => Math.abs(a.duration - duration) - Math.abs(b.duration - duration));
+      const best = list[0];
+      if (duration && Math.abs(best.duration - duration) > 15) continue; // kemungkinan versi lain
+      return best;
+    } catch (err) {
+      console.error('Gagal cari lirik:', err.message);
+    }
+  }
+  return null;
+}
+
+function renderLyrics(t, i) {
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`🎵 ${t.title}`)
+    .setFooter({ text: `Diminta oleh ${t.requestedBy}` });
+  if (t.artist) embed.setAuthor({ name: t.artist });
+
+  if (!t.lines) {
+    return embed.setDescription('*Lirik bertimestamp tidak ditemukan untuk lagu ini.*');
+  }
+  const start = Math.max(0, i - 2);
+  const view = t.lines
+    .slice(start, i + 4)
+    .map((l, k) => (start + k === i ? `**▶ ${l.text || '♪'}**` : l.text || '♪'))
+    .join('\n');
+  return embed.setDescription(view || '♪');
+}
+
+function finishCurrent() {
+  if (!current) return;
+  clearInterval(current.timer);
+  try {
+    current.proc?.kill('SIGKILL');
+  } catch {}
+  if (current.lyricMsg) {
+    const done = new EmbedBuilder()
+      .setColor(0x2b2d31)
+      .setTitle(`✅ Selesai: ${current.title}`)
+      .setFooter({ text: `Diminta oleh ${current.requestedBy}` });
+    current.lyricMsg.edit({ embeds: [done] }).catch(() => {});
+  }
+  current = null;
+}
+
+async function playNext() {
+  if (current) return;
+  if (musicQueue.length === 0) return processTTSQueue();
+
+  const track = musicQueue.shift();
+  const connection = getVoiceConnection(track.guildId);
+  if (!connection) {
+    musicQueue.length = 0;
+    return;
+  }
+
+  try {
+    const proc = spawn('yt-dlp', ['-f', 'bestaudio/best', '-o', '-', '--no-playlist', '--quiet', track.url], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    proc.on('error', (err) => console.error('yt-dlp error:', err.message));
+
+    const resource = createAudioResource(proc.stdout, { inputType: StreamType.Arbitrary });
+
+    // Musik menggantikan TTS yang sedang berjalan
+    ttsQueue.length = 0;
+    isSpeaking = false;
+
+    current = { ...track, proc, resource, timer: null, lyricMsg: null };
+    connection.subscribe(audioPlayer);
+    audioPlayer.play(resource);
+
+    current.lyricMsg = await track.channel.send({ embeds: [renderLyrics(current, -1)] });
+
+    if (current.lines) {
+      const me = current;
+      let last = -2;
+      me.timer = setInterval(() => {
+        if (current !== me) return clearInterval(me.timer);
+        const pos = me.resource.playbackDuration / 1000 + LYRIC_OFFSET;
+        const i = me.lines.findLastIndex((l) => l.t <= pos);
+        if (i === last) return;
+        last = i;
+        me.lyricMsg.edit({ embeds: [renderLyrics(me, i)] }).catch(() => {});
+      }, 400);
+    }
+  } catch (err) {
+    console.error('Gagal putar lagu:', err.message);
+    finishCurrent();
+    playNext();
+  }
+}
+
+audioPlayer.on(AudioPlayerStatus.Idle, () => {
+  if (current) {
+    finishCurrent();
+    return playNext();
+  }
+  isSpeaking = false;
+  processTTSQueue();
+});
+
+audioPlayer.on('error', (err) => {
+  console.error('AudioPlayer error:', err.message);
+  if (current) {
+    finishCurrent();
+    return playNext();
+  }
+  isSpeaking = false;
+  processTTSQueue();
+});
+
+// ───────────────────────── Antrean TTS ─────────────────────────
 const ttsQueue = [];
 let isSpeaking = false;
 
 async function processTTSQueue() {
+  if (current) {
+    ttsQueue.length = 0; // jangan ganggu musik
+    return;
+  }
   if (isSpeaking || ttsQueue.length === 0) return;
 
   const { text, guildId } = ttsQueue.shift();
@@ -82,22 +269,12 @@ async function processTTSQueue() {
   }
 }
 
-audioPlayer.on(AudioPlayerStatus.Idle, () => {
-  isSpeaking = false;
-  processTTSQueue();
-});
-
-audioPlayer.on('error', (err) => {
-  console.error('AudioPlayer error:', err.message);
-  isSpeaking = false;
-  processTTSQueue();
-});
-
 function speakTTS(text, guildId) {
   ttsQueue.push({ text, guildId });
   processTTSQueue();
 }
 
+// ───────────────────────── Voice Connection ─────────────────────────
 async function connectToVC(channelId = targetChannelId) {
   if (!shouldStay || !channelId) return;
 
@@ -116,7 +293,7 @@ async function connectToVC(channelId = targetChannelId) {
       guildId: channel.guild.id,
       adapterCreator: channel.guild.voiceAdapterCreator,
       selfDeaf: true,
-      selfMute: false, // Wajib false biar bot bisa ngomong TTS
+      selfMute: false, // Wajib false biar bot bisa ngomong TTS dan musik
     });
 
     connection.subscribe(audioPlayer);
@@ -144,21 +321,17 @@ async function connectToVC(channelId = targetChannelId) {
   }
 }
 
+// ───────────────────────── Events ─────────────────────────
 client.once(Events.ClientReady, async (c) => {
   console.log(`Login sebagai ${c.user.tag}`);
 
   c.user.setPresence({
     status: 'online',
-    activities: [
-      {
-        name: 'Jagain Streak VC 🔥',
-        type: ActivityType.Watching,
-      },
-    ],
+    activities: [{ name: 'Jagain Streak VC 🔥', type: ActivityType.Watching }],
   });
 
   await c.application.commands.set(commands);
-  console.log('Slash commands (/join, /leave, /lirik) aktif!');
+  console.log('Slash commands aktif: /join /leave /lirik /play /skip /stop /pause /resume');
 
   connectToVC(targetChannelId);
 });
@@ -171,7 +344,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!userVC) {
       return interaction.reply({
         content: 'Masuk ke Voice Channel dulu bro, baru ketik `/join`!',
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -183,6 +356,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   if (interaction.commandName === 'leave') {
     shouldStay = false;
+    musicQueue.length = 0;
+    audioPlayer.stop(true);
     const connection = getVoiceConnection(interaction.guildId);
     if (connection) connection.destroy();
     return interaction.reply('Oke bro, cabut dulu dari VC 👋');
@@ -193,10 +368,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.deferReply();
 
     try {
-      const res = await fetch(
-        `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
-        { headers: { 'User-Agent': 'babu-discord-bot/1.0' } }
-      );
+      const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(query)}`, {
+        headers: { 'User-Agent': 'babu-discord-bot/1.0' },
+      });
       const data = await res.json();
       const song = data.find((item) => item.plainLyrics);
 
@@ -222,6 +396,85 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.editReply('Gagal ambil lirik, coba lagi bentar ya bro.');
     }
   }
+
+  if (interaction.commandName === 'play') {
+    const query = interaction.options.getString('query');
+    const userVC = interaction.member.voice?.channel;
+    if (!userVC) {
+      return interaction.reply({
+        content: 'Masuk ke Voice Channel dulu bro, baru ketik `/play`!',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    await interaction.deferReply();
+
+    try {
+      // Pastikan bot ada di VC user
+      let connection = getVoiceConnection(interaction.guildId);
+      if (!connection || connection.joinConfig.channelId !== userVC.id) {
+        targetChannelId = userVC.id;
+        shouldStay = true;
+        await connectToVC(userVC.id);
+        connection = getVoiceConnection(interaction.guildId);
+      }
+      if (!connection) return interaction.editReply('Gagal masuk ke Voice Channel 😢');
+      await entersState(connection, VoiceConnectionStatus.Ready, 15_000).catch(() => {});
+
+      const info = await searchYT(query);
+      const lyric = await findLyrics(query, info.title, info.duration);
+
+      const track = {
+        guildId: interaction.guildId,
+        channel: interaction.channel,
+        url: info.url,
+        title: lyric?.trackName || cleanTitle(info.title) || info.title,
+        artist: lyric?.artistName || info.uploader,
+        lines: lyric ? parseLRC(lyric.syncedLyrics) : null,
+        requestedBy: interaction.member.displayName,
+      };
+      musicQueue.push(track);
+
+      if (current) {
+        return interaction.editReply(`➕ Masuk antrean (#${musicQueue.length}): **${track.title}**`);
+      }
+      await interaction.editReply(`▶ Memutar: **${track.title}**`);
+      return playNext();
+    } catch (err) {
+      console.error('Error /play:', err.message);
+      return interaction.editReply('Gagal memutar lagu. Cek dulu yt-dlp dan ffmpeg sudah terpasang ya bro.');
+    }
+  }
+
+  if (interaction.commandName === 'skip') {
+    if (!current) {
+      return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
+    }
+    audioPlayer.stop(true);
+    return interaction.reply('⏭ Lagu dilewati');
+  }
+
+  if (interaction.commandName === 'stop') {
+    musicQueue.length = 0;
+    if (current) audioPlayer.stop(true);
+    return interaction.reply('⏹ Musik dihentikan dan antrean dikosongkan');
+  }
+
+  if (interaction.commandName === 'pause') {
+    if (!current) {
+      return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
+    }
+    audioPlayer.pause();
+    return interaction.reply('⏸ Dijeda');
+  }
+
+  if (interaction.commandName === 'resume') {
+    if (!current) {
+      return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
+    }
+    audioPlayer.unpause();
+    return interaction.reply('▶ Dilanjutkan');
+  }
 });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
@@ -237,10 +490,9 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   // 2. Sapaan TTS otomatis saat member (bukan bot) baru masuk ke VC target
   if (newState.member?.user?.bot) return;
 
-  const baruMasuk =
-    oldState.channelId !== targetChannelId && newState.channelId === targetChannelId;
+  const baruMasuk = oldState.channelId !== targetChannelId && newState.channelId === targetChannelId;
 
-    if (baruMasuk) {
+  if (baruMasuk) {
     const nama = newState.member.displayName.replace(/[^\p{L}\p{N}\s]/gu, '').trim() || 'kawan';
     console.log(`Menunggu 1 detik sebelum menyapa ${nama}...`);
 
@@ -249,7 +501,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
       if (newState.member.voice?.channelId === targetChannelId) {
         speakTTS(`Halo ${nama}, selamat datang!`, newState.guild.id);
       }
-    }, 1_000); // 1000 ms = 1 detik (ubah ke 1500 atau 2000 kalau kurang lama)
+    }, 1_000);
   }
 });
 
