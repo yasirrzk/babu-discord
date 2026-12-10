@@ -419,7 +419,7 @@ async function playNext(replyInteraction = null) {
 
     // Beri tahu Activity ada lagu baru, lalu sinkronkan posisi tiap detik
     activity.setTrack(track.guildId, {
-      id: ++trackSeq,
+      id: `${Date.now()}-${++trackSeq}`,
       title: track.title,
       artist: track.artist || '',
       requestedBy: track.requestedBy,

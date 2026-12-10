@@ -147,7 +147,7 @@ function startActivityServer({
           const buf = Buffer.from(await upstream.arrayBuffer());
           res.writeHead(200, {
             'Content-Type': ct,
-            'Cache-Control': 'public, max-age=3600',
+            'Cache-Control': 'private, max-age=60',
             'X-Content-Type-Options': 'nosniff',
           });
           res.end(buf);

@@ -36,6 +36,7 @@ const state = {
   lastTimeText: '',
   userOffset: 0,
   tickId: null,
+  coverReqId: 0,
   lineEls: [],
 };
 
@@ -83,30 +84,34 @@ function livePosition() {
 }
 
 function clearCover() {
+  state.coverReqId++;
   els.bgArt.classList.remove('visible');
   els.bgArt.classList.add('hidden');
+  els.bgArt.src = '';
   els.bgArt.removeAttribute('src');
   els.coverWrap.classList.add('hidden');
+  els.coverArt.src = '';
   els.coverArt.removeAttribute('src');
 }
 
 function loadCover(track) {
-  if (!track.thumbnail || !state.guildId) {
-    clearCover();
-    return;
-  }
+  clearCover();
+  if (!track.thumbnail || !state.guildId) return;
+  const reqId = ++state.coverReqId;
   const coverUrl = `./cover?guild=${encodeURIComponent(state.guildId)}&v=${encodeURIComponent(track.id ?? '')}`;
   const probe = new Image();
   probe.onload = () => {
-    if (state.track?.id !== track.id) return;
+    if (reqId !== state.coverReqId || state.track?.id !== track.id) return;
     els.coverArt.src = coverUrl;
     els.coverWrap.classList.remove('hidden');
     els.bgArt.src = coverUrl;
     els.bgArt.classList.remove('hidden');
-    requestAnimationFrame(() => els.bgArt.classList.add('visible'));
+    requestAnimationFrame(() => {
+      if (reqId === state.coverReqId) els.bgArt.classList.add('visible');
+    });
   };
   probe.onerror = () => {
-    if (state.track?.id === track.id) clearCover();
+    if (reqId === state.coverReqId) clearCover();
   };
   probe.src = coverUrl;
 }
