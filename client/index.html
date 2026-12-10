@@ -3,37 +3,63 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Lirik Activity</title>
+    <title>Lirik</title>
   </head>
   <body>
+    <div class="backdrop" aria-hidden="true">
+      <img id="bg-art" class="bg-art hidden" alt="" />
+      <div class="bg-scrim"></div>
+      <div class="bg-grain"></div>
+    </div>
+
     <div id="app">
-      <header class="topbar">
-        <div class="track-info">
-          <div id="track-title" class="track-title">Menunggu lagu...</div>
-          <div id="track-meta" class="track-meta">Ketik /play di voice channel</div>
+      <header id="topbar" class="topbar">
+        <div class="now-playing">
+          <div id="cover-wrap" class="cover-wrap hidden">
+            <img id="cover-art" class="cover-art" alt="" />
+          </div>
+          <div class="track-info">
+            <div id="track-title" class="track-title"></div>
+            <div id="track-meta" class="track-meta"></div>
+          </div>
         </div>
-        <div class="status-wrap">
+        <div id="status-wrap" class="status-wrap" title="Status koneksi">
           <span id="status-dot" class="status-dot connecting"></span>
-          <span id="status-text" class="status-text">Menghubungkan...</span>
+          <span id="status-text" class="status-text">menghubungkan</span>
         </div>
       </header>
 
       <main id="lyrics-stage" class="lyrics-stage">
         <div id="empty-state" class="empty-state">
-          <div class="empty-icon">🎵</div>
-          <h2 id="empty-title">Belum ada lagu yang diputar</h2>
-          <p id="empty-desc">Gunakan perintah <code>/play &lt;judul lagu&gt;</code> di Discord untuk mulai memutar musik dan menampilkan lirik.</p>
+          <svg class="vinyl-mark" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <circle cx="32" cy="32" r="29" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.5" />
+            <circle cx="32" cy="32" r="21" stroke="currentColor" stroke-opacity="0.14" stroke-width="1" />
+            <circle cx="32" cy="32" r="13" stroke="currentColor" stroke-opacity="0.14" stroke-width="1" />
+            <circle cx="32" cy="32" r="5" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5" />
+            <circle cx="32" cy="32" r="1.5" fill="currentColor" fill-opacity="0.7" />
+          </svg>
+          <h2 id="empty-title">Sunyi sejenak</h2>
+          <p id="empty-desc">Putar lagu lewat <code>/play</code> di voice channel untuk menampilkan lirik.</p>
         </div>
         <div id="lyrics-list" class="lyrics-list hidden"></div>
       </main>
 
       <footer id="player-bar" class="player-bar hidden">
-        <span id="time-current" class="time-label">0:00</span>
         <div class="progress-track">
           <div id="progress-fill" class="progress-fill"></div>
         </div>
-        <span id="time-total" class="time-label">0:00</span>
-        <span id="pause-badge" class="pause-badge hidden">DIJEDA</span>
+        <div class="time-row">
+          <span id="time-current" class="time-label">0:00</span>
+          <div class="footer-center">
+            <span id="pause-badge" class="pause-badge hidden">dijeda</span>
+            <div class="sync-nudge" title="Geser sinkronisasi lirik jika YouTube berbeda intro">
+              <button id="sync-minus" type="button" aria-label="Perlambat lirik 0.5 detik">−</button>
+              <span id="sync-val">0.0s</span>
+              <button id="sync-plus" type="button" aria-label="Percepat lirik 0.5 detik">+</button>
+            </div>
+          </div>
+          <span id="time-total" class="time-label">0:00</span>
+        </div>
       </footer>
     </div>
 

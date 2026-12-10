@@ -2,8 +2,12 @@ import './style.css';
 import { DiscordSDK } from '@discord/embedded-app-sdk';
 
 const els = {
+  bgArt: document.getElementById('bg-art'),
+  coverWrap: document.getElementById('cover-wrap'),
+  coverArt: document.getElementById('cover-art'),
   trackTitle: document.getElementById('track-title'),
   trackMeta: document.getElementById('track-meta'),
+  statusWrap: document.getElementById('status-wrap'),
   statusDot: document.getElementById('status-dot'),
   statusText: document.getElementById('status-text'),
   lyricsStage: document.getElementById('lyrics-stage'),
@@ -16,20 +20,52 @@ const els = {
   timeTotal: document.getElementById('time-total'),
   progressFill: document.getElementById('progress-fill'),
   pauseBadge: document.getElementById('pause-badge'),
+  syncWrap: document.querySelector('.sync-nudge'),
+  syncMinus: document.getElementById('sync-minus'),
+  syncPlus: document.getElementById('sync-plus'),
+  syncVal: document.getElementById('sync-val'),
 };
 
 const state = {
+  guildId: '',
   track: null,
   pos: 0,
   paused: true,
   syncAt: performance.now(),
   activeIdx: -1,
+  lastTimeText: '',
+  userOffset: 0,
+  tickId: null,
   lineEls: [],
 };
+
+function updateSyncBadge() {
+  const v = state.userOffset;
+  els.syncVal.textContent = `${v > 0 ? '+' : ''}${v.toFixed(1)}s`;
+  els.syncWrap.classList.toggle('adjusted', v !== 0);
+}
+
+function stopTicker() {
+  if (state.tickId !== null) {
+    clearInterval(state.tickId);
+    state.tickId = null;
+  }
+}
+
+function ensureTicker() {
+  if (!state.track || state.paused) {
+    stopTicker();
+    return;
+  }
+  if (state.tickId === null) {
+    state.tickId = setInterval(updatePlaybackUI, 120);
+  }
+}
 
 function setStatus(kind, label) {
   els.statusDot.className = `status-dot ${kind}`;
   els.statusText.textContent = label;
+  els.statusWrap.classList.toggle('is-connected', kind === 'connected');
 }
 
 function formatTime(sec) {
@@ -46,34 +82,74 @@ function livePosition() {
   return state.track.duration ? Math.min(raw, state.track.duration) : raw;
 }
 
+function clearCover() {
+  els.bgArt.classList.remove('visible');
+  els.bgArt.classList.add('hidden');
+  els.bgArt.removeAttribute('src');
+  els.coverWrap.classList.add('hidden');
+  els.coverArt.removeAttribute('src');
+}
+
+function loadCover(track) {
+  if (!track.thumbnail || !state.guildId) {
+    clearCover();
+    return;
+  }
+  const coverUrl = `./cover?guild=${encodeURIComponent(state.guildId)}&v=${encodeURIComponent(track.id ?? '')}`;
+  const probe = new Image();
+  probe.onload = () => {
+    if (state.track?.id !== track.id) return;
+    els.coverArt.src = coverUrl;
+    els.coverWrap.classList.remove('hidden');
+    els.bgArt.src = coverUrl;
+    els.bgArt.classList.remove('hidden');
+    requestAnimationFrame(() => els.bgArt.classList.add('visible'));
+  };
+  probe.onerror = () => {
+    if (state.track?.id === track.id) clearCover();
+  };
+  probe.src = coverUrl;
+}
+
 function showIdle() {
+  stopTicker();
   state.track = null;
   state.activeIdx = -1;
+  state.lastTimeText = '';
+  state.userOffset = 0;
   state.lineEls = [];
 
-  els.trackTitle.textContent = 'Menunggu lagu...';
-  els.trackMeta.textContent = 'Ketik /play di voice channel';
+  clearCover();
+  els.trackTitle.textContent = '';
+  els.trackMeta.textContent = '';
   els.lyricsList.innerHTML = '';
   els.lyricsList.classList.add('hidden');
   els.playerBar.classList.add('hidden');
   els.emptyState.classList.remove('hidden');
-  els.emptyTitle.textContent = 'Belum ada lagu yang diputar';
-  els.emptyDesc.innerHTML =
-    'Gunakan perintah <code>/play &lt;judul lagu&gt;</code> di Discord untuk mulai memutar musik dan menampilkan lirik.';
+  els.emptyTitle.textContent = 'Sunyi sejenak';
+  els.emptyDesc.innerHTML = 'Putar lagu lewat <code>/play</code> di voice channel untuk menampilkan lirik.';
 }
 
 function renderTrack(track) {
+  stopTicker();
   state.track = track;
   state.pos = 0;
-  state.paused = false;
+  state.paused = true;
   state.syncAt = performance.now();
   state.activeIdx = -1;
+  state.lastTimeText = '';
+  state.userOffset = 0;
+  updateSyncBadge();
+
+  loadCover(track);
 
   els.trackTitle.textContent = track.title || 'Tanpa Judul';
-  const metaParts = [track.artist, track.requestedBy ? `Diminta oleh ${track.requestedBy}` : ''].filter(Boolean);
-  els.trackMeta.textContent = metaParts.join(' • ') || 'Sedang diputar';
+  const metaParts = [track.artist, track.requestedBy ? `diminta ${track.requestedBy}` : ''].filter(Boolean);
+  els.trackMeta.textContent = metaParts.join(' · ');
 
+  els.timeCurrent.textContent = '0:00';
   els.timeTotal.textContent = formatTime(track.duration);
+  els.progressFill.style.transform = 'scaleX(0)';
   els.playerBar.classList.remove('hidden');
   els.pauseBadge.classList.add('hidden');
 
@@ -84,7 +160,7 @@ function renderTrack(track) {
     els.lyricsList.classList.add('hidden');
     els.emptyState.classList.remove('hidden');
     els.emptyTitle.textContent = track.title || 'Sedang diputar';
-    els.emptyDesc.textContent = 'Lirik bertimestamp tidak tersedia untuk lagu ini.';
+    els.emptyDesc.textContent = 'Lirik tersinkron belum tersedia untuk lagu ini.';
     return;
   }
 
@@ -95,8 +171,13 @@ function renderTrack(track) {
   for (const line of track.lines) {
     const div = document.createElement('div');
     const text = (line.text || '').trim();
-    div.className = text ? 'lyric-line' : 'lyric-line instrumental';
-    div.textContent = text || '• • •';
+    if (text) {
+      div.className = 'lyric-line';
+      div.textContent = text;
+    } else {
+      div.className = 'lyric-line instrumental';
+      div.innerHTML = '<span></span><span></span><span></span>';
+    }
     frag.appendChild(div);
     state.lineEls.push(div);
   }
@@ -114,30 +195,42 @@ function findActiveLine(lines, t) {
 }
 
 function updatePlaybackUI() {
-  if (state.track) {
-    const pos = livePosition();
-    els.timeCurrent.textContent = formatTime(pos);
-    const pct = state.track.duration > 0 ? Math.min(100, (pos / state.track.duration) * 100) : 0;
-    els.progressFill.style.width = `${pct.toFixed(2)}%`;
-    els.pauseBadge.classList.toggle('hidden', !state.paused);
+  if (!state.track) return;
 
-    if (state.lineEls.length > 0) {
-      const offset = Number(state.track.lyricOffset) || 0;
-      const idx = findActiveLine(state.track.lines, pos + offset);
-      if (idx !== state.activeIdx) {
-        state.activeIdx = idx;
-        for (let i = 0; i < state.lineEls.length; i++) {
-          const el = state.lineEls[i];
-          el.classList.toggle('active', i === idx);
-          el.classList.toggle('past', i < idx);
-        }
-        if (idx >= 0 && state.lineEls[idx]) {
-          state.lineEls[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
+  const pos = livePosition();
+  const timeText = formatTime(pos);
+  if (timeText !== state.lastTimeText) {
+    state.lastTimeText = timeText;
+    els.timeCurrent.textContent = timeText;
+  }
+
+  const ratio = state.track.duration > 0 ? Math.min(1, pos / state.track.duration) : 0;
+  els.progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+  els.pauseBadge.classList.toggle('hidden', !state.paused || pos === 0);
+
+  if (state.lineEls.length > 0) {
+    const offset = (Number(state.track.lyricOffset) || 0) + state.userOffset;
+    const idx = findActiveLine(state.track.lines, pos + offset);
+    if (idx !== state.activeIdx) {
+      const prev = state.activeIdx;
+      state.activeIdx = idx;
+
+      const lo = prev >= 0 ? Math.max(0, Math.min(prev, idx) - 1) : 0;
+      const hi = prev >= 0 ? Math.min(state.lineEls.length - 1, Math.max(prev, idx) + 1) : state.lineEls.length - 1;
+      for (let i = lo; i <= hi; i++) {
+        const el = state.lineEls[i];
+        el.classList.toggle('active', i === idx);
+        el.classList.toggle('past', i < idx);
+        el.classList.toggle('near', Math.abs(i - idx) === 1);
+      }
+
+      const activeEl = state.lineEls[idx];
+      if (idx >= 0 && activeEl) {
+        const targetTop = activeEl.offsetTop - els.lyricsStage.clientHeight / 2 + activeEl.offsetHeight / 2;
+        els.lyricsStage.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
       }
     }
   }
-  requestAnimationFrame(updatePlaybackUI);
 }
 
 async function resolveGuildId() {
@@ -165,14 +258,14 @@ function connectWS(guildId) {
   let retryDelay = 1000;
 
   function open() {
-    setStatus('connecting', 'Menghubungkan...');
+    setStatus('connecting', 'menghubungkan');
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws?guild=${encodeURIComponent(guildId)}`;
     const ws = new WebSocket(wsUrl);
 
     ws.addEventListener('open', () => {
       retryDelay = 1000;
-      setStatus('connected', 'Terhubung');
+      setStatus('connected', 'terhubung');
     });
 
     ws.addEventListener('message', (event) => {
@@ -188,13 +281,15 @@ function connectWS(guildId) {
         state.pos = Number(msg.pos) || 0;
         state.paused = Boolean(msg.paused);
         state.syncAt = performance.now();
+        updatePlaybackUI();
+        ensureTicker();
       } else if (msg.type === 'idle') {
         showIdle();
       }
     });
 
     ws.addEventListener('close', () => {
-      setStatus('connecting', 'Menyambung ulang...');
+      setStatus('connecting', 'menyambung ulang');
       setTimeout(open, retryDelay);
       retryDelay = Math.min(retryDelay * 1.5, 10_000);
     });
@@ -208,17 +303,27 @@ function connectWS(guildId) {
 }
 
 async function bootstrap() {
-  requestAnimationFrame(updatePlaybackUI);
+  els.syncMinus.addEventListener('click', () => {
+    state.userOffset = Math.round((state.userOffset - 0.5) * 10) / 10;
+    updateSyncBadge();
+    updatePlaybackUI();
+  });
+  els.syncPlus.addEventListener('click', () => {
+    state.userOffset = Math.round((state.userOffset + 0.5) * 10) / 10;
+    updateSyncBadge();
+    updatePlaybackUI();
+  });
 
   const guildId = await resolveGuildId();
   if (!/^\d{5,25}$/.test(guildId)) {
-    setStatus('error', 'Guild tidak ditemukan');
-    els.emptyTitle.textContent = 'Guild ID tidak terdeteksi';
+    setStatus('error', 'guild tidak ditemukan');
+    els.emptyTitle.textContent = 'Buka dari Voice Channel';
     els.emptyDesc.innerHTML =
-      'Buka Activity ini dari Voice Channel Discord, atau uji lewat browser dengan menambahkan <code>?guild=&lt;GUILD_ID&gt;</code> di URL.';
+      'Jalankan Activity ini dari Discord, atau uji lokal dengan menambahkan <code>?guild=&lt;GUILD_ID&gt;</code>.';
     return;
   }
 
+  state.guildId = guildId;
   connectWS(guildId);
 }
 

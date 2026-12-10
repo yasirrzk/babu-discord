@@ -57,7 +57,6 @@ function startActivityServer({
     }
   }
 
-  // Posisi terkini, dihitung dari sync terakhir dari bot
   function livePos(room) {
     return room.paused ? room.pos : room.pos + (Date.now() - room.syncAt) / 1000;
   }
@@ -67,10 +66,10 @@ function startActivityServer({
     const room = getRoom(guildId);
     room.track = track;
     room.pos = 0;
-    room.paused = false;
+    room.paused = true;
     room.syncAt = Date.now();
     broadcast(room, { type: 'track', track });
-    broadcast(room, { type: 'sync', pos: 0, paused: false });
+    broadcast(room, { type: 'sync', pos: 0, paused: true });
   }
 
   function sync(guildId, pos, paused) {
@@ -129,6 +128,37 @@ function startActivityServer({
       return res.end('ok');
     }
 
+    if (pathname === '/cover') {
+      const parsed = new URL(req.url, 'http://localhost');
+      const guildId = parsed.searchParams.get('guild') || '';
+      const room = GUILD_RE.test(guildId) ? rooms.get(guildId) : null;
+      const thumbUrl = room?.track?.thumbnail;
+      if (!thumbUrl || !/^https?:\/\//i.test(thumbUrl)) {
+        res.writeHead(404);
+        return res.end();
+      }
+      fetch(thumbUrl)
+        .then(async (upstream) => {
+          if (!upstream.ok) {
+            res.writeHead(404);
+            return res.end();
+          }
+          const ct = upstream.headers.get('content-type') || 'image/jpeg';
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          res.writeHead(200, {
+            'Content-Type': ct,
+            'Cache-Control': 'public, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(buf);
+        })
+        .catch(() => {
+          if (!res.headersSent) res.writeHead(502);
+          res.end();
+        });
+      return;
+    }
+
     const indexFile = path.join(root, 'index.html');
     if (!fs.existsSync(indexFile)) {
       res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -185,7 +215,7 @@ function startActivityServer({
       ws.isAlive = true;
     });
     ws.on('error', () => {});
-    ws.on('message', () => {}); // klien tidak mengirim apa-apa yang perlu diproses
+    ws.on('message', () => {}); 
     ws.on('close', () => {
       room.clients.delete(ws);
       dropIfEmpty(ws.guildId);
@@ -199,7 +229,6 @@ function startActivityServer({
     }
   });
 
-  // Buang koneksi yang sudah mati. Ping juga menjaga tunnel tidak menutup koneksi yang diam.
   const heartbeat = setInterval(() => {
     for (const ws of wss.clients) {
       if (!ws.isAlive) {

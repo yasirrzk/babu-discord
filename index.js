@@ -29,6 +29,7 @@ const {
 } = require('@discordjs/voice');
 const googleTTS = require('google-tts-api');
 const { startActivityServer } = require('./activityServer');
+const { AudioMixer } = require('./audioMixer');
 
 const execFileP = promisify(execFile);
 
@@ -38,6 +39,8 @@ let shouldStay = true;
 
 // Geser lirik kalau terasa terlalu cepat (angka negatif) atau terlambat (positif), satuan detik
 const LYRIC_OFFSET = 0;
+// Kompensasi latensi buffer PCM -> Opus -> Discord VC (detik)
+const PIPELINE_LATENCY_SEC = 0.25;
 
 // ───────────────────────── Activity (tampilan lirik) ─────────────────────────
 // Port ini yang dipetakan lewat tunnel / URL Mappings di Developer Portal.
@@ -95,8 +98,17 @@ const commands = [
   new SlashCommandBuilder().setName('queue').setDescription('Lihat daftar antrean musik saat ini'),
 ];
 
-// ───────────────────────── Audio Player ─────────────────────────
+// ───────────────────────── Audio Player & Mixer ─────────────────────────
 const audioPlayer = createAudioPlayer();
+const audioMixer = new AudioMixer();
+
+function attachMixerToConnection(connection, { stream, isNew }) {
+  connection.subscribe(audioPlayer);
+  if (isNew || audioPlayer.state.status === AudioPlayerStatus.Idle) {
+    const resource = createAudioResource(stream, { inputType: StreamType.Raw });
+    audioPlayer.play(resource);
+  }
+}
 
 // ───────────────────────── Musik & Lirik ─────────────────────────
 const musicQueue = [];
@@ -325,18 +337,21 @@ async function findLyrics(query, ytTitle, duration) {
   return null;
 }
 
-// Kirim posisi putar terkini ke Activity. Dipanggil tiap detik dan saat pause/resume.
+// Kirim posisi putar terkini ke Activity. Dipanggil saat audio mulai, tiap detik, dan saat pause/resume.
 function pushSync() {
   if (!current) return;
-  // Selain Playing (jeda, buffering) dianggap tidak maju, supaya lirik tidak jalan sendiri
-  const paused = audioPlayer.state.status !== AudioPlayerStatus.Playing;
-  activity.sync(current.guildId, current.resource.playbackDuration / 1000, paused);
+  const paused = audioMixer.musicPaused || !audioMixer.musicHasStarted;
+  const pos = audioMixer.musicHasStarted
+    ? Math.max(0, audioMixer.musicPositionSec - PIPELINE_LATENCY_SEC)
+    : 0;
+  activity.sync(current.guildId, pos, paused);
 }
 
 function finishCurrent() {
   if (!current) return;
   const finished = current;
   clearInterval(finished.timer);
+  audioMixer.stopMusic();
   try {
     finished.proc?.kill('SIGKILL');
   } catch {}
@@ -369,7 +384,7 @@ function finishCurrent() {
 
 async function playNext(replyInteraction = null) {
   if (current) return;
-  if (musicQueue.length === 0) return processTTSQueue();
+  if (musicQueue.length === 0) return;
 
   const track = musicQueue.shift();
   const connection = getVoiceConnection(track.guildId);
@@ -384,19 +399,11 @@ async function playNext(replyInteraction = null) {
     });
     proc.on('error', (err) => console.error('yt-dlp error:', err.message));
 
-    const resource = createAudioResource(proc.stdout, {
-      inputType: StreamType.Arbitrary,
-      inlineVolume: true,
-    });
-    resource.volume?.setVolume(currentVolume);
+    audioMixer.setMusicVolume(currentVolume);
+    current = { ...track, proc, timer: null };
 
-    // Musik menggantikan TTS yang sedang berjalan
-    ttsQueue.length = 0;
-    isSpeaking = false;
-
-    current = { ...track, proc, resource, timer: null };
-    connection.subscribe(audioPlayer);
-    audioPlayer.play(resource);
+    const out = audioMixer.playMusic(proc.stdout);
+    attachMixerToConnection(connection, out);
 
     const payload = buildMusicPanel(track, { paused: false });
     try {
@@ -417,6 +424,7 @@ async function playNext(replyInteraction = null) {
       artist: track.artist || '',
       requestedBy: track.requestedBy,
       duration: track.duration || 0,
+      thumbnail: track.thumbnail || null,
       lyricOffset: LYRIC_OFFSET,
       hasLyrics: Boolean(track.lines),
       lines: track.lines || [],
@@ -434,20 +442,28 @@ async function playNext(replyInteraction = null) {
   }
 }
 
-audioPlayer.on(AudioPlayerStatus.Idle, () => {
+audioMixer.on('musicStart', () => {
+  pushSync();
+});
+
+audioMixer.on('musicEnd', () => {
   if (current) {
     finishCurrent();
-    return playNext();
+    playNext();
   }
+});
+
+audioMixer.on('ttsEnd', () => {
   isSpeaking = false;
   processTTSQueue();
 });
 
 audioPlayer.on('error', (err) => {
   console.error('AudioPlayer error:', err.message);
+  audioMixer.stopAll();
   if (current) {
     finishCurrent();
-    return playNext();
+    playNext();
   }
   isSpeaking = false;
   processTTSQueue();
@@ -458,10 +474,6 @@ const ttsQueue = [];
 let isSpeaking = false;
 
 async function processTTSQueue() {
-  if (current) {
-    ttsQueue.length = 0; // jangan ganggu musik
-    return;
-  }
   if (isSpeaking || ttsQueue.length === 0) return;
 
   const { text, guildId } = ttsQueue.shift();
@@ -478,10 +490,8 @@ async function processTTSQueue() {
 
     const res = await fetch(url);
     const stream = Readable.fromWeb(res.body);
-    const resource = createAudioResource(stream);
-
-    connection.subscribe(audioPlayer);
-    audioPlayer.play(resource);
+    const out = audioMixer.playTTS(stream);
+    attachMixerToConnection(connection, out);
   } catch (err) {
     console.error('Gagal putar TTS:', err.message);
     isSpeaking = false;
@@ -586,22 +596,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.customId === 'music_vol_down' || interaction.customId === 'music_vol_up') {
       const delta = interaction.customId === 'music_vol_up' ? 0.2 : -0.2;
       currentVolume = Math.min(2.0, Math.max(0.1, Math.round((currentVolume + delta) * 10) / 10));
-      current.resource?.volume?.setVolume(currentVolume);
-      const paused = audioPlayer.state.status === AudioPlayerStatus.Paused;
-      return interaction.update(buildMusicPanel(current, { paused }));
+      audioMixer.setMusicVolume(currentVolume);
+      return interaction.update(buildMusicPanel(current, { paused: audioMixer.musicPaused }));
     }
 
     if (interaction.customId === 'music_pause') {
-      const isPaused = audioPlayer.state.status === AudioPlayerStatus.Paused;
-      if (isPaused) audioPlayer.unpause();
-      else audioPlayer.pause();
+      if (audioMixer.musicPaused) audioMixer.resumeMusic();
+      else audioMixer.pauseMusic();
       pushSync();
-      return interaction.update(buildMusicPanel(current, { paused: !isPaused }));
+      return interaction.update(buildMusicPanel(current, { paused: audioMixer.musicPaused }));
     }
 
     if (interaction.customId === 'music_skip') {
       loopTrack = false;
-      audioPlayer.stop(true);
+      finishCurrent();
+      playNext();
       return interaction.reply({ content: '⏭ Lagu dilewati', flags: MessageFlags.Ephemeral });
     }
 
@@ -626,7 +635,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
       skipHistoryPush = true;
       musicQueue.unshift(curTrack);
       musicQueue.unshift(prev);
-      audioPlayer.stop(true);
+      finishCurrent();
+      playNext();
       return interaction.reply({ content: `⏮ Memutar kembali: **${prev.title}**`, flags: MessageFlags.Ephemeral });
     }
 
@@ -643,8 +653,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (interaction.customId === 'music_loop') {
       loopTrack = !loopTrack;
-      const paused = audioPlayer.state.status === AudioPlayerStatus.Paused;
-      return interaction.update(buildMusicPanel(current, { paused }));
+      return interaction.update(buildMusicPanel(current, { paused: audioMixer.musicPaused }));
     }
 
     if (interaction.customId === 'music_stop') {
@@ -652,7 +661,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       loopTrack = false;
       musicQueue.length = 0;
       panelMessage = null;
-      audioPlayer.stop(true);
+      finishCurrent();
       return interaction.update(buildMusicPanel(stoppedTrack, { ended: true }));
     }
 
@@ -694,7 +703,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
   if (interaction.commandName === 'leave') {
     shouldStay = false;
+    loopTrack = false;
     musicQueue.length = 0;
+    ttsQueue.length = 0;
+    isSpeaking = false;
+    finishCurrent();
+    audioMixer.stopAll();
     audioPlayer.stop(true);
     const connection = getVoiceConnection(interaction.guildId);
     if (connection) connection.destroy();
@@ -778,8 +792,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       if (current) {
         if (panelMessage) {
-          const paused = audioPlayer.state.status === AudioPlayerStatus.Paused;
-          panelMessage.edit(buildMusicPanel(current, { paused })).catch(() => {});
+          panelMessage.edit(buildMusicPanel(current, { paused: audioMixer.musicPaused })).catch(() => {});
         }
         return interaction.editReply(`➕ Masuk antrean (#${musicQueue.length}): **${track.title}**`);
       }
@@ -794,13 +807,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!current) {
       return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
     }
-    audioPlayer.stop(true);
+    loopTrack = false;
+    finishCurrent();
+    playNext();
     return interaction.reply('⏭ Lagu dilewati');
   }
 
   if (interaction.commandName === 'stop') {
+    loopTrack = false;
     musicQueue.length = 0;
-    if (current) audioPlayer.stop(true);
+    if (current) finishCurrent();
     return interaction.reply('⏹ Musik dihentikan dan antrean dikosongkan');
   }
 
@@ -808,8 +824,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!current) {
       return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
     }
-    audioPlayer.pause();
+    audioMixer.pauseMusic();
     pushSync();
+    if (panelMessage) panelMessage.edit(buildMusicPanel(current, { paused: true })).catch(() => {});
     return interaction.reply('⏸ Dijeda');
   }
 
@@ -817,8 +834,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
     if (!current) {
       return interaction.reply({ content: 'Lagi nggak ada lagu yang diputar.', flags: MessageFlags.Ephemeral });
     }
-    audioPlayer.unpause();
+    audioMixer.resumeMusic();
     pushSync();
+    if (panelMessage) panelMessage.edit(buildMusicPanel(current, { paused: false })).catch(() => {});
     return interaction.reply('▶ Dilanjutkan');
   }
 
