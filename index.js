@@ -505,8 +505,22 @@ function speakTTS(text, guildId) {
 }
 
 // ───────────────────────── Voice Connection ─────────────────────────
+let reconnectTimer = null;
+
+function scheduleReconnect(delayMs = 5_000) {
+  if (!shouldStay || reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToVC(targetChannelId);
+  }, delayMs);
+}
+
 async function connectToVC(channelId = targetChannelId) {
   if (!shouldStay || !channelId) return;
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
   try {
     const channel = await client.channels.fetch(channelId);
@@ -516,7 +530,11 @@ async function connectToVC(channelId = targetChannelId) {
     }
 
     const existing = getVoiceConnection(channel.guild.id);
-    if (existing) existing.destroy();
+    if (existing) {
+      try {
+        existing.destroy();
+      } catch {}
+    }
 
     const connection = joinVoiceChannel({
       channelId: channel.id,
@@ -527,6 +545,15 @@ async function connectToVC(channelId = targetChannelId) {
     });
 
     connection.subscribe(audioPlayer);
+
+    connection.on('error', (err) => {
+      console.error('VoiceConnection error:', err.message);
+      if (!shouldStay) return;
+      try {
+        connection.destroy();
+      } catch {}
+      scheduleReconnect(10_000);
+    });
 
     connection.on(VoiceConnectionStatus.Ready, () => {
       console.log(`Berhasil stay di VC: ${channel.name}`);
@@ -541,15 +568,29 @@ async function connectToVC(channelId = targetChannelId) {
         ]);
       } catch {
         console.log('Bot terputus dari VC, mencoba masuk lagi dalam 5 detik...');
-        connection.destroy();
-        if (shouldStay) setTimeout(() => connectToVC(targetChannelId), 5_000);
+        try {
+          connection.destroy();
+        } catch {}
+        scheduleReconnect(5_000);
       }
     });
   } catch (err) {
     console.error('Gagal join VC:', err.message);
-    if (shouldStay) setTimeout(() => connectToVC(targetChannelId), 10_000);
+    scheduleReconnect(10_000);
   }
 }
+
+client.on(Events.Error, (err) => {
+  console.error('Discord client error:', err.message);
+});
+
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection:', err);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
 
 // ───────────────────────── Events ─────────────────────────
 client.once(Events.ClientReady, async (c) => {
