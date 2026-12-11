@@ -19,7 +19,11 @@ const els = {
   timeCurrent: document.getElementById('time-current'),
   timeTotal: document.getElementById('time-total'),
   progressFill: document.getElementById('progress-fill'),
-  pauseBadge: document.getElementById('pause-badge'),
+  btnPrev: document.getElementById('btn-prev'),
+  btnPlayPause: document.getElementById('btn-playpause'),
+  btnNext: document.getElementById('btn-next'),
+  iconPause: document.getElementById('icon-pause'),
+  iconPlay: document.getElementById('icon-play'),
   syncWrap: document.querySelector('.sync-nudge'),
   syncMinus: document.getElementById('sync-minus'),
   syncPlus: document.getElementById('sync-plus'),
@@ -28,6 +32,7 @@ const els = {
 
 const state = {
   guildId: '',
+  ws: null,
   track: null,
   pos: 0,
   paused: true,
@@ -39,6 +44,12 @@ const state = {
   coverReqId: 0,
   lineEls: [],
 };
+
+function sendControl(action) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: 'control', action }));
+  }
+}
 
 function updateSyncBadge() {
   const v = state.userOffset;
@@ -156,16 +167,23 @@ function renderTrack(track) {
   els.timeTotal.textContent = formatTime(track.duration);
   els.progressFill.style.transform = 'scaleX(0)';
   els.playerBar.classList.remove('hidden');
-  els.pauseBadge.classList.add('hidden');
+  els.btnPrev.disabled = !track.canPrev;
+  els.iconPause.classList.remove('hidden');
+  els.iconPlay.classList.add('hidden');
 
   els.lyricsList.innerHTML = '';
+  els.lyricsList.classList.remove('static');
   state.lineEls = [];
 
-  if (!track.hasLyrics || !Array.isArray(track.lines) || track.lines.length === 0) {
+  const hasSynced = Boolean(track.hasLyrics && Array.isArray(track.lines) && track.lines.length > 0);
+  const hasPlain = Boolean(Array.isArray(track.plainLines) && track.plainLines.length > 0);
+  els.syncWrap.classList.toggle('hidden', !hasSynced);
+
+  if (!hasSynced && !hasPlain) {
     els.lyricsList.classList.add('hidden');
     els.emptyState.classList.remove('hidden');
     els.emptyTitle.textContent = track.title || 'Sedang diputar';
-    els.emptyDesc.textContent = 'Lirik tersinkron belum tersedia untuk lagu ini.';
+    els.emptyDesc.textContent = 'Lirik belum tersedia untuk lagu ini.';
     return;
   }
 
@@ -173,18 +191,32 @@ function renderTrack(track) {
   els.lyricsList.classList.remove('hidden');
 
   const frag = document.createDocumentFragment();
-  for (const line of track.lines) {
-    const div = document.createElement('div');
-    const text = (line.text || '').trim();
-    if (text) {
-      div.className = 'lyric-line';
-      div.textContent = text;
-    } else {
-      div.className = 'lyric-line instrumental';
-      div.innerHTML = '<span></span><span></span><span></span>';
+  if (hasSynced) {
+    for (const line of track.lines) {
+      const div = document.createElement('div');
+      const text = (line.text || '').trim();
+      if (text) {
+        div.className = 'lyric-line';
+        div.textContent = text;
+      } else {
+        div.className = 'lyric-line instrumental';
+        div.innerHTML = '<span></span><span></span><span></span>';
+      }
+      frag.appendChild(div);
+      state.lineEls.push(div);
     }
-    frag.appendChild(div);
-    state.lineEls.push(div);
+  } else {
+    els.lyricsList.classList.add('static');
+    for (const line of track.plainLines) {
+      const div = document.createElement('div');
+      if (line) {
+        div.className = 'lyric-line';
+        div.textContent = line;
+      } else {
+        div.className = 'lyric-spacer';
+      }
+      frag.appendChild(div);
+    }
   }
   els.lyricsList.appendChild(frag);
   els.lyricsStage.scrollTop = 0;
@@ -211,7 +243,9 @@ function updatePlaybackUI() {
 
   const ratio = state.track.duration > 0 ? Math.min(1, pos / state.track.duration) : 0;
   els.progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
-  els.pauseBadge.classList.toggle('hidden', !state.paused || pos === 0);
+  const showPlay = state.paused && pos > 0;
+  els.iconPause.classList.toggle('hidden', showPlay);
+  els.iconPlay.classList.toggle('hidden', !showPlay);
 
   if (state.lineEls.length > 0) {
     const offset = (Number(state.track.lyricOffset) || 0) + state.userOffset;
@@ -267,6 +301,7 @@ function connectWS(guildId) {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${proto}//${window.location.host}/ws?guild=${encodeURIComponent(guildId)}`;
     const ws = new WebSocket(wsUrl);
+    state.ws = ws;
 
     ws.addEventListener('open', () => {
       retryDelay = 1000;
@@ -308,6 +343,10 @@ function connectWS(guildId) {
 }
 
 async function bootstrap() {
+  els.btnPrev.addEventListener('click', () => sendControl('prev'));
+  els.btnPlayPause.addEventListener('click', () => sendControl('togglePause'));
+  els.btnNext.addEventListener('click', () => sendControl('next'));
+
   els.syncMinus.addEventListener('click', () => {
     state.userOffset = Math.round((state.userOffset - 0.5) * 10) / 10;
     updateSyncBadge();

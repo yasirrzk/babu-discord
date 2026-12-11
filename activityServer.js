@@ -26,7 +26,12 @@ function startActivityServer({
   port = 3000,
   host = '127.0.0.1',
   distDir = path.join(__dirname, 'client', 'dist'),
+  onControl = null,
 } = {}) {
+  let controlHandler = onControl;
+  function setControlHandler(fn) {
+    controlHandler = fn;
+  }
   const root = path.resolve(distDir);
   // guildId -> { clients:Set<ws>, track, pos, paused, syncAt }
   const rooms = new Map();
@@ -215,7 +220,17 @@ function startActivityServer({
       ws.isAlive = true;
     });
     ws.on('error', () => {});
-    ws.on('message', () => {}); 
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg?.type === 'control' && ['prev', 'next', 'togglePause'].includes(msg.action)) {
+        controlHandler?.(ws.guildId, msg.action);
+      }
+    });
     ws.on('close', () => {
       room.clients.delete(ws);
       dropIfEmpty(ws.guildId);
@@ -256,7 +271,7 @@ function startActivityServer({
     server.close();
   }
 
-  return { server, setTrack, sync, clear, close };
+  return { server, setTrack, sync, clear, setControlHandler, close };
 }
 
 module.exports = { startActivityServer };

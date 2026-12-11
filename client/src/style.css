@@ -5,7 +5,7 @@
   --ink-faint: rgba(255, 255, 255, 0.28);
   --track-bg: rgba(255, 255, 255, 0.16);
   --track-fill: rgba(255, 255, 255, 0.9);
-  --ok: #34d399;
+  /* --ok: #34d399; */
   --warn: #fbbf24;
   --err: #f87171;
 }
@@ -272,6 +272,22 @@ body {
   transform: scale(1.015) translateZ(0);
 }
 
+.lyrics-list.static {
+  padding: 28px 0 64px;
+  gap: 12px;
+}
+
+.lyrics-list.static .lyric-line {
+  font-size: clamp(1.08rem, 2.2vw, 1.38rem);
+  font-weight: 500;
+  opacity: 0.84;
+  transform: none;
+}
+
+.lyrics-list.static .lyric-spacer {
+  height: 12px;
+}
+
 /* Instrumental waiting dots */
 .lyric-line.instrumental {
   display: inline-flex;
@@ -341,13 +357,70 @@ body {
 }
 
 .time-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
-.footer-center {
+.time-row > .time-label {
+  justify-self: start;
+}
+
+.controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  justify-self: center;
+}
+
+.ctrl-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.78);
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+}
+
+.ctrl-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ctrl-btn:hover:not(:disabled) {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.ctrl-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.ctrl-btn:disabled {
+  opacity: 0.26;
+  cursor: default;
+}
+
+.ctrl-btn.ctrl-main {
+  width: 36px;
+  height: 36px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.ctrl-btn.ctrl-main:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.time-right {
+  justify-self: end;
   display: inline-flex;
   align-items: center;
   gap: 10px;

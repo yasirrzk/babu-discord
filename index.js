@@ -277,12 +277,12 @@ function buildQueueEmbed() {
   return embed;
 }
 
-function parseLRC(lrc) {
+function parseLRC(lrc, scale = 1) {
   return lrc
     .split('\n')
     .map((l) => {
       const m = l.match(/^\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)$/);
-      return m ? { t: +m[1] * 60 + parseFloat(m[2]), text: m[3] } : null;
+      return m ? { t: (+m[1] * 60 + parseFloat(m[2])) * scale, text: m[3] } : null;
     })
     .filter(Boolean);
 }
@@ -291,6 +291,16 @@ function cleanTitle(title) {
   return title
     .replace(/[\(\[][^\)\]]*[\)\]]/g, '')
     .replace(/official|video|music|lyrics?|lirik|audio|mv|hd|4k/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripCoverTitle(title) {
+  return cleanTitle(title)
+    .replace(/[-–—|]\s*(?:cover|acoustic|live|remix|karaoke|slowed|reverb|sped\s*up|fingerstyle|piano|guitar|version|ver\.?).*$/i, '')
+    .replace(/\b(?:cover\s+by|covered\s+by|feat\.?|ft\.?)\s+.*$/i, '')
+    .replace(/\b(?:cover|acoustic|live|remix|karaoke|slowed|reverb|sped\s*up)\b/gi, '')
+    .replace(/[-–—|]\s*$/, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -369,27 +379,86 @@ async function searchYT(query) {
   };
 }
 
+async function searchLRCLIB(q) {
+  const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
+    headers: { 'User-Agent': 'babu-discord-bot/1.0' },
+  });
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
+}
+
 async function findLyrics(query, ytTitle, duration) {
   // Kalau query berupa link, jangan dicari ke LRCLIB; cukup pakai judul video
   const isLink = /^https?:\/\//i.test(query);
-  const tries = [...new Set([isLink ? null : query, cleanTitle(ytTitle)].filter(Boolean))];
-  for (const q of tries) {
+  const cleaned = cleanTitle(ytTitle);
+  const stripped = stripCoverTitle(ytTitle);
+
+  const primaryTries = [...new Set([isLink ? null : query, cleaned].filter(Boolean))];
+  let plainFallback = null;
+
+  // 1. Cari lirik bertimestamp ketat (selisih durasi <= 15 detik)
+  for (const q of primaryTries) {
     try {
-      const res = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
-        headers: { 'User-Agent': 'babu-discord-bot/1.0' },
-      });
-      const data = await res.json();
+      const data = await searchLRCLIB(q);
+      if (!plainFallback) plainFallback = data.find((d) => d.plainLyrics) || null;
       const list = data.filter((d) => d.syncedLyrics);
       if (!list.length) continue;
       if (duration) list.sort((a, b) => Math.abs(a.duration - duration) - Math.abs(b.duration - duration));
       const best = list[0];
-      if (duration && Math.abs(best.duration - duration) > 15) continue; // kemungkinan versi lain
-      return best;
+      if (duration && Math.abs(best.duration - duration) > 15) continue;
+      return { ...best, scale: 1 };
     } catch (err) {
       console.error('Gagal cari lirik:', err.message);
     }
   }
+
+  // 2. Fallback untuk video cover / live / intro beda: pakai judul inti & longgarkan durasi (<= 45 detik)
+  const fallbackTries = [...new Set([stripped, cleaned].filter(Boolean))];
+  for (const q of fallbackTries) {
+    try {
+      const data = await searchLRCLIB(q);
+      if (!plainFallback) plainFallback = data.find((d) => d.plainLyrics) || null;
+      const list = data.filter((d) => d.syncedLyrics);
+      if (!list.length) continue;
+      if (duration) list.sort((a, b) => Math.abs(a.duration - duration) - Math.abs(b.duration - duration));
+      const best = list[0];
+      if (duration && best.duration && Math.abs(best.duration - duration) > 45) continue;
+      let scale = 1;
+      if (duration && best.duration) {
+        const ratio = duration / best.duration;
+        if (ratio >= 0.85 && ratio <= 1.15) scale = ratio;
+      }
+      return { ...best, scale };
+    } catch (err) {
+      console.error('Gagal cari lirik fallback:', err.message);
+    }
+  }
+
+  // 3. Fallback terakhir: lirik statis (plainLyrics) jika tersedia
+  if (plainFallback) {
+    return { ...plainFallback, syncedLyrics: null, scale: 1 };
+  }
   return null;
+}
+
+function applyLyricsToTrack(track, lyric) {
+  if (!lyric) {
+    track.lines = null;
+    track.plainLines = null;
+    return;
+  }
+  if (lyric.syncedLyrics) {
+    track.lines = parseLRC(lyric.syncedLyrics, lyric.scale || 1);
+    track.plainLines = null;
+  } else if (lyric.plainLyrics) {
+    track.lines = null;
+    track.plainLines = lyric.plainLyrics.split('\n').map((s) => s.trim());
+  } else {
+    track.lines = null;
+    track.plainLines = null;
+  }
+  if (lyric.trackName && !track.isCover) track.title = lyric.trackName;
+  if (lyric.artistName && !track.isCover) track.artist = lyric.artistName;
 }
 
 // Kirim posisi putar terkini ke Activity. Dipanggil saat audio mulai, tiap detik, dan saat pause/resume.
@@ -417,11 +486,14 @@ function finishCurrent() {
     guildId: finished.guildId,
     channelId: finished.channelId,
     url: finished.url,
+    rawTitle: finished.rawTitle,
     title: finished.title,
     artist: finished.artist,
     duration: finished.duration,
     thumbnail: finished.thumbnail,
+    isCover: finished.isCover,
     lines: finished.lines,
+    plainLines: finished.plainLines,
     requestedBy: finished.requestedBy,
     requestedById: finished.requestedById,
   };
@@ -452,9 +524,7 @@ async function playNext(replyInteraction = null) {
     // Untuk lagu dari playlist/mix, cari lirik secara lazy tepat sebelum diputar
     if (track.lines === undefined) {
       const lyric = await findLyrics(track.rawTitle || track.title, track.rawTitle || track.title, track.duration);
-      track.lines = lyric ? parseLRC(lyric.syncedLyrics) : null;
-      if (lyric?.trackName) track.title = lyric.trackName;
-      if (lyric?.artistName) track.artist = lyric.artistName;
+      applyLyricsToTrack(track, lyric);
     }
 
     const proc = spawn('yt-dlp', ['-f', 'bestaudio/best', '-o', '-', '--no-playlist', '--quiet', track.url], {
@@ -489,8 +559,10 @@ async function playNext(replyInteraction = null) {
       duration: track.duration || 0,
       thumbnail: track.thumbnail || null,
       lyricOffset: LYRIC_OFFSET,
-      hasLyrics: Boolean(track.lines),
+      hasLyrics: Boolean(track.lines && track.lines.length > 0),
       lines: track.lines || [],
+      plainLines: track.plainLines || null,
+      canPrev: musicHistory.length > 0,
     });
 
     const me = current;
@@ -507,6 +579,52 @@ async function playNext(replyInteraction = null) {
 
 audioMixer.on('musicStart', () => {
   pushSync();
+});
+
+function playPreviousTrack() {
+  if (!current) return null;
+  const prev = musicHistory.pop();
+  if (!prev) return null;
+  const curTrack = {
+    guildId: current.guildId,
+    channelId: current.channelId,
+    url: current.url,
+    rawTitle: current.rawTitle,
+    title: current.title,
+    artist: current.artist,
+    duration: current.duration,
+    thumbnail: current.thumbnail,
+    isCover: current.isCover,
+    lines: current.lines,
+    plainLines: current.plainLines,
+    requestedBy: current.requestedBy,
+    requestedById: current.requestedById,
+  };
+  loopTrack = false;
+  skipHistoryPush = true;
+  musicQueue.unshift(curTrack);
+  musicQueue.unshift(prev);
+  finishCurrent();
+  playNext();
+  return prev;
+}
+
+activity.setControlHandler((guildId, action) => {
+  if (!current || current.guildId !== guildId) return;
+  if (action === 'next') {
+    loopTrack = false;
+    finishCurrent();
+    playNext();
+  } else if (action === 'prev') {
+    playPreviousTrack();
+  } else if (action === 'togglePause') {
+    if (audioMixer.musicPaused) audioMixer.resumeMusic();
+    else audioMixer.pauseMusic();
+    pushSync();
+    if (panelMessage) {
+      panelMessage.edit(buildMusicPanel(current, { paused: audioMixer.musicPaused })).catch(() => {});
+    }
+  }
 });
 
 audioMixer.on('musicEnd', () => {
@@ -719,28 +837,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (interaction.customId === 'music_back') {
-      const prev = musicHistory.pop();
+      const prev = playPreviousTrack();
       if (!prev) {
         return interaction.reply({ content: 'Belum ada lagu sebelumnya.', flags: MessageFlags.Ephemeral });
       }
-      const curTrack = {
-        guildId: current.guildId,
-        channelId: current.channelId,
-        url: current.url,
-        title: current.title,
-        artist: current.artist,
-        duration: current.duration,
-        thumbnail: current.thumbnail,
-        lines: current.lines,
-        requestedBy: current.requestedBy,
-        requestedById: current.requestedById,
-      };
-      loopTrack = false;
-      skipHistoryPush = true;
-      musicQueue.unshift(curTrack);
-      musicQueue.unshift(prev);
-      finishCurrent();
-      playNext();
       return interaction.reply({ content: `⏮ Memutar kembali: **${prev.title}**`, flags: MessageFlags.Ephemeral });
     }
 
@@ -890,7 +990,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
             artist: info.uploader,
             duration: info.duration,
             thumbnail: info.thumbnail,
+            isCover: /\b(cover|acoustic|live|remix)\b/i.test(info.title),
             lines: undefined, // dicari lazy saat lagu mulai diputar
+            plainLines: null,
             requestedBy: interaction.member.displayName,
             requestedById: interaction.user.id,
           });
@@ -920,14 +1022,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         channelId: interaction.channelId,
         url: info.url,
         rawTitle: info.title,
-        title: lyric?.trackName || cleanTitle(info.title) || info.title,
-        artist: lyric?.artistName || info.uploader,
+        title: cleanTitle(info.title) || info.title,
+        artist: info.uploader,
         duration: info.duration,
         thumbnail: info.thumbnail,
-        lines: lyric ? parseLRC(lyric.syncedLyrics) : null,
+        isCover: /\b(cover|acoustic|live|remix)\b/i.test(info.title),
+        lines: null,
+        plainLines: null,
         requestedBy: interaction.member.displayName,
         requestedById: interaction.user.id,
       };
+      applyLyricsToTrack(track, lyric);
       musicQueue.push(track);
 
       if (current) {
