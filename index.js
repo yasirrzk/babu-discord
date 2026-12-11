@@ -84,11 +84,11 @@ const commands = [
     ),
   new SlashCommandBuilder()
     .setName('play')
-    .setDescription('Putar lagu dengan lirik berjalan')
+    .setDescription('Putar lagu, playlist, atau mix YouTube dengan lirik berjalan')
     .addStringOption((opt) =>
       opt
         .setName('query')
-        .setDescription('Judul lagu + artis, atau link YouTube')
+        .setDescription('Judul lagu + artis, atau link YouTube (video / playlist / mix)')
         .setRequired(true)
     ),
   new SlashCommandBuilder().setName('skip').setDescription('Lewati lagu yang sedang diputar'),
@@ -295,7 +295,64 @@ function cleanTitle(title) {
     .trim();
 }
 
+const MAX_PLAYLIST_ITEMS = 50;
+const MAX_MIX_ITEMS = 25;
+
+function parsePlaylistInfo(query) {
+  if (!/^https?:\/\//i.test(query)) return { isList: false, isMix: false };
+  try {
+    const u = new URL(query);
+    const list = u.searchParams.get('list');
+    if (list) return { isList: true, isMix: /^RD/i.test(list) };
+    if (u.pathname.startsWith('/playlist')) return { isList: true, isMix: false };
+  } catch {}
+  return { isList: false, isMix: false };
+}
+
+function normalizeYTEntry(e) {
+  const id = e.id || '';
+  const url =
+    e.webpage_url ||
+    (e.url && /^https?:\/\//i.test(e.url) ? e.url : id ? `https://www.youtube.com/watch?v=${id}` : null);
+  const thumbnail =
+    e.thumbnail ||
+    (Array.isArray(e.thumbnails) && e.thumbnails.length > 0 ? e.thumbnails[e.thumbnails.length - 1].url : null) ||
+    (id ? `https://i.ytimg.com/vi/${id}/hqdefault.jpg` : null);
+  return {
+    url,
+    title: e.title || 'Tanpa Judul',
+    uploader: e.uploader || e.channel || '',
+    duration: e.duration || 0,
+    thumbnail,
+  };
+}
+
 async function searchYT(query) {
+  const { isList, isMix } = parsePlaylistInfo(query);
+
+  if (isList) {
+    const limit = isMix ? MAX_MIX_ITEMS : MAX_PLAYLIST_ITEMS;
+    const { stdout } = await execFileP(
+      'yt-dlp',
+      ['--flat-playlist', '--dump-single-json', '--yes-playlist', '--no-warnings', '--playlist-end', String(limit), query],
+      { maxBuffer: 25 * 1024 * 1024, timeout: 45_000 }
+    );
+    const json = JSON.parse(stdout);
+    const rawEntries = Array.isArray(json.entries) ? json.entries : [];
+    const tracks = rawEntries
+      .filter((e) => e && e.title && !/^\[(Deleted|Private) video\]$/i.test(e.title))
+      .map(normalizeYTEntry)
+      .filter((t) => Boolean(t.url));
+
+    if (tracks.length > 0) {
+      return {
+        playlistTitle: json.title || (isMix ? 'YouTube Mix' : 'YouTube Playlist'),
+        isMix,
+        tracks,
+      };
+    }
+  }
+
   const target = /^https?:\/\//i.test(query) ? query : `ytsearch1:${query}`;
   const { stdout } = await execFileP(
     'yt-dlp',
@@ -306,11 +363,9 @@ async function searchYT(query) {
   const e = json.entries ? json.entries[0] : json;
   if (!e) throw new Error('Video tidak ditemukan');
   return {
-    url: e.webpage_url || e.url,
-    title: e.title,
-    uploader: e.uploader || e.channel || '',
-    duration: e.duration || 0,
-    thumbnail: e.thumbnail || null,
+    playlistTitle: null,
+    isMix: false,
+    tracks: [normalizeYTEntry(e)],
   };
 }
 
@@ -394,6 +449,14 @@ async function playNext(replyInteraction = null) {
   }
 
   try {
+    // Untuk lagu dari playlist/mix, cari lirik secara lazy tepat sebelum diputar
+    if (track.lines === undefined) {
+      const lyric = await findLyrics(track.rawTitle || track.title, track.rawTitle || track.title, track.duration);
+      track.lines = lyric ? parseLRC(lyric.syncedLyrics) : null;
+      if (lyric?.trackName) track.title = lyric.trackName;
+      if (lyric?.artistName) track.artist = lyric.artistName;
+    }
+
     const proc = spawn('yt-dlp', ['-f', 'bestaudio/best', '-o', '-', '--no-playlist', '--quiet', track.url], {
       stdio: ['ignore', 'pipe', 'ignore'],
     });
@@ -814,13 +877,49 @@ client.on(Events.InteractionCreate, async (interaction) => {
       if (!connection) return interaction.editReply('Gagal masuk ke Voice Channel 😢');
       await entersState(connection, VoiceConnectionStatus.Ready, 15_000).catch(() => {});
 
-      const info = await searchYT(query);
+      const { playlistTitle, isMix, tracks: foundTracks } = await searchYT(query);
+
+      if (foundTracks.length > 1) {
+        for (const info of foundTracks) {
+          musicQueue.push({
+            guildId: interaction.guildId,
+            channelId: interaction.channelId,
+            url: info.url,
+            rawTitle: info.title,
+            title: cleanTitle(info.title) || info.title,
+            artist: info.uploader,
+            duration: info.duration,
+            thumbnail: info.thumbnail,
+            lines: undefined, // dicari lazy saat lagu mulai diputar
+            requestedBy: interaction.member.displayName,
+            requestedById: interaction.user.id,
+          });
+        }
+
+        const label = isMix ? 'Mix' : 'Playlist';
+        if (current) {
+          if (panelMessage) {
+            panelMessage.edit(buildMusicPanel(current, { paused: audioMixer.musicPaused })).catch(() => {});
+          }
+          return interaction.editReply(
+            `📃 Menambahkan **${foundTracks.length} lagu** dari ${label} **${playlistTitle}** ke antrean!`
+          );
+        }
+
+        await interaction.editReply(
+          `📃 Memuat **${foundTracks.length} lagu** dari ${label} **${playlistTitle}** ke antrean!`
+        );
+        return playNext();
+      }
+
+      const info = foundTracks[0];
       const lyric = await findLyrics(query, info.title, info.duration);
 
       const track = {
         guildId: interaction.guildId,
         channelId: interaction.channelId,
         url: info.url,
+        rawTitle: info.title,
         title: lyric?.trackName || cleanTitle(info.title) || info.title,
         artist: lyric?.artistName || info.uploader,
         duration: info.duration,
